@@ -1,5 +1,5 @@
 const { fail, codes } = require('./errors');
-const { parseDurationMs, pickLevelForRange, normalizeLabels, nextWindowStart, LEVEL_MS } = require('./series-key');
+const { parseDurationMs, pickLevelForRange, normalizeLabels, nextWindowStart, truncateWindowStart, LEVEL_MS, LEVELS } = require('./series-key');
 const { SimpleSketch } = require('./sketch');
 const { evalExpr } = require('./rules');
 
@@ -227,7 +227,7 @@ class QueryEngine {
   // (e.g. backfill wrote 1h while the picker chose 1m).
   async _fallbackStorageRows({ seriesList, level, start, end }) {
     const seriesKeys = seriesList.map(s => s.seriesKey);
-    for (const alt of ['1m', '5m', '1h', '1d', '1w', '1mo']) {
+    for (const alt of LEVELS) {
       if (alt === level) continue;
       const rows = await this.storage.queryWindows({ seriesKeys, level: alt, from: start, to: end });
       if (rows.length) return { rows: this.storage.mergeRows(rows), level: alt };
@@ -241,6 +241,49 @@ class QueryEngine {
     const rows = await this.storage.queryWindows({ seriesKeys, level, from: start, to: end });
     if (!rows.length) return this._fallbackStorageRows({ seriesList, level, start, end });
     return { rows: this.storage.mergeRows(rows), level };
+  }
+
+  // Batch fallback: resolve every plan that missed its picked level with one
+  // range read per candidate level (instead of one read per plan). Plans are
+  // assigned rows by their own [start, end) and series keys; a plan leaves the
+  // pending set at the first level that has rows for it, matching single-query
+  // fallback semantics. This bounds I/O to at most 6 reads for the whole batch.
+  async _fallbackStorageRowsBatch({ plans }) {
+    if (!plans.length) return;
+    const pending = new Set(plans);
+    for (const alt of LEVELS) {
+      const targets = [...pending].filter(p => p.level !== alt);
+      if (!targets.length) continue;
+      const keys = new Set();
+      let minStart = Infinity;
+      let maxEnd = -Infinity;
+      for (const p of targets) {
+        for (const s of p.seriesList) keys.add(s.seriesKey);
+        if (p.start < minStart) minStart = p.start;
+        if (p.end > maxEnd) maxEnd = p.end;
+      }
+      const rows = await this.storage.queryWindows({ seriesKeys: [...keys], level: alt, from: minStart, to: maxEnd });
+      const bySeries = new Map();
+      for (const row of rows.length ? this.storage.mergeRows(rows) : []) {
+        if (!bySeries.has(row.seriesKey)) bySeries.set(row.seriesKey, []);
+        bySeries.get(row.seriesKey).push(row);
+      }
+      for (const p of targets) {
+        const planKeys = new Set(p.seriesList.map(s => s.seriesKey));
+        const stored = [];
+        for (const seriesKey of planKeys) {
+          for (const row of bySeries.get(seriesKey) || []) {
+            if (row.windowStart >= p.start && row.windowStart < p.end) stored.push(row);
+          }
+        }
+        if (stored.length) {
+          p.stored = stored;
+          p.storageLevel = alt;
+          pending.delete(p);
+        }
+      }
+      if (!pending.size) break;
+    }
   }
 
   /**
@@ -580,13 +623,13 @@ class QueryEngine {
           }
           plan.storageLevel = level;
           plan.stored = stored;
-          if (!stored.length) {
-            const fallback = await this._fallbackStorageRows({ seriesList: plan.seriesList, level, start: plan.start, end: plan.end });
-            plan.stored = fallback.rows;
-            plan.storageLevel = fallback.level;
-          }
         }
       }
+      // Cross-level fallback is batched: instead of one read-per-plan-per-level,
+      // collect all plans that missed their picked level and resolve them with
+      // one shared range read per candidate level.
+      const missed = atomicPlans.filter(p => p.seriesList.length && p.stored && !p.stored.length);
+      await this._fallbackStorageRowsBatch({ plans: missed });
     }
     for (const plan of atomicPlans) {
       if (!plan.stored) {
@@ -614,6 +657,128 @@ class QueryEngine {
       else if (plan.type === 'derived') results[plan.index] = await this.derived(plan.raw);
     }
     return results;
+  }
+
+  /**
+   * Read pre-aggregated rollup buckets of one level in [from, to) with a single
+   * storage read and tally each bucket on its own. This is the "split into time
+   * units and add the units up" path: callers needing a per-hour/per-day
+   * breakdown over a long range use this instead of one total() per window,
+   * which would otherwise build tens of thousands of request objects.
+   * Returns [{ windowStart, data, _count, completeness, ... }] sorted by time.
+   */
+  async buckets({ metric, from, to, level, labels, groupBy }) {
+    const m = this.registry.getMetric(metric);
+    if (m.kind === 'gauge') {
+      fail(codes.E_KIND_MISMATCH, 'buckets() requires counter/histogram', { kind: m.kind });
+    }
+    const { start, end } = this._validateRange(from, to);
+    const bucketLevel = level || pickLevelForRange(start, end);
+    if (!LEVEL_MS[bucketLevel]) fail(codes.E_INVALID_QUERY, `unsupported bucket level: ${bucketLevel}`);
+    const seriesList = this._matchSeries(metric, labels);
+    if (!seriesList.length) return [];
+    const seriesKeys = seriesList.map(s => s.seriesKey);
+
+    // Read every level at or above the bucket level in one pass per level, plus
+    // one memory snapshot. Fresh data may still live in 1m memory/fine rollups
+    // that have not been rolled up to `bucketLevel` yet; coarse rows win, finer
+    // rows fill the gaps so no window is double counted or silently dropped.
+    const levels = LEVELS.filter(l => LEVEL_MS[l] <= LEVEL_MS[bucketLevel]);
+    const rowsByLevel = new Map();
+    if (this.storage) {
+      for (const lvl of levels) {
+        const rows = await this.storage.queryWindows({ seriesKeys, level: lvl, from: start, to: end });
+        rowsByLevel.set(lvl, rows.length ? this.storage.mergeRows(rows) : []);
+      }
+    }
+    const activeSnapshots = this._snapshotActiveWindows(new Set(seriesList.map(s => s.id)));
+
+    const bucketStarts = new Set();
+    for (const [lvl, rows] of rowsByLevel) {
+      for (const row of rows) bucketStarts.add(truncateWindowStart(row.windowStart, bucketLevel));
+    }
+    for (const item of activeSnapshots) {
+      const ws = truncateWindowStart(item.windowStart, bucketLevel);
+      if (ws >= start && ws < end) bucketStarts.add(ws);
+    }
+
+    const byId = new Map(seriesList.map(s => [s.id, s]));
+    const out = [];
+    for (const bucketStart of [...bucketStarts].sort((a, b) => a - b)) {
+      const bucketEnd = Math.min(nextWindowStart(bucketStart, bucketLevel), end);
+      // Candidate units from coarse to fine; a unit covered by a coarser one is
+      // skipped, mirroring _tallyAtomic's cross-level dedup semantics.
+      const candidates = [];
+      for (const lvl of [...levels].reverse()) {
+        for (const row of rowsByLevel.get(lvl) || []) {
+          const ws = row.windowStart;
+          if (ws >= bucketStart && ws < bucketEnd) candidates.push({ seriesKey: row.seriesKey, windowStart: ws, level: lvl, row });
+        }
+      }
+      for (const item of activeSnapshots) {
+        if (item.windowStart >= bucketStart && item.windowStart < bucketEnd) {
+          const s = byId.get(item.seriesId);
+          if (s) candidates.push({ seriesKey: s.seriesKey, windowStart: item.windowStart, level: this.timeWheel.activeLevel, snap: item.snap });
+        }
+      }
+      const collected = this._tallyBucketUnits({ bucketStart, bucketEnd, seriesList, candidates });
+      out.push({ windowStart: bucketStart, ...this._formatTotal(collected, { groupBy }) });
+    }
+    return out;
+  }
+
+  _tallyBucketUnits({ bucketStart, bucketEnd, seriesList, candidates }) {
+    const states = new Map();
+    for (const s of seriesList) {
+      states.set(s.seriesKey, { series: s, sum: 0, count: 0, completeMs: 0, incomplete: new Set(), unrecoverable: new Set() });
+    }
+    const overlapMs = (ws, windowLevel) => {
+      const wEnd = nextWindowStart(ws, windowLevel);
+      return Math.max(0, Math.min(wEnd, bucketEnd) - Math.max(ws, bucketStart));
+    };
+    const covered = new Map(); // seriesKey -> [{ start, end, level }]
+    const isCovered = (seriesKey, c) => (covered.get(seriesKey) || []).some(r => r.level !== c.level && LEVEL_MS[r.level] > LEVEL_MS[c.level] && c.windowStart >= r.start && c.windowStart < r.end);
+
+    // Coarse levels first (candidates already ordered), so finer units inside a
+    // strictly coarser window of the SAME series are dropped, not double counted.
+    for (const c of candidates) {
+      if (isCovered(c.seriesKey, c)) continue;
+      if (!covered.has(c.seriesKey)) covered.set(c.seriesKey, []);
+      covered.get(c.seriesKey).push({ start: c.windowStart, end: nextWindowStart(c.windowStart, c.level), level: c.level });
+      const state = states.get(c.seriesKey);
+      if (!state) continue;
+      const unit = c.row || c.snap;
+      const completeness = unit.completeness || 'complete';
+      if (completeness !== 'complete') {
+        const key = `${c.seriesKey}|${c.windowStart}`;
+        state.incomplete.add(key);
+        if (completeness === 'unrecoverable') state.unrecoverable.add(key);
+        continue;
+      }
+      state.sum += Number(unit.sum) || 0;
+      state.count += Number(unit.count) || 0;
+      state.completeMs += overlapMs(c.windowStart, c.level);
+    }
+
+    const incompleteWindows = [];
+    const unrecoverableWindows = [];
+    let count = 0;
+    for (const state of states.values()) {
+      incompleteWindows.push(...state.incomplete);
+      unrecoverableWindows.push(...state.unrecoverable);
+      count += state.count;
+    }
+    const result = {
+      states,
+      incompleteWindows: [...new Set(incompleteWindows)],
+      unrecoverableWindows: [...new Set(unrecoverableWindows)],
+      count,
+      level: null,
+      start: bucketStart,
+      end: bucketEnd
+    };
+    result.completeness = completenessOf(result);
+    return result;
   }
 
   async derived({ metric, from, to }) {

@@ -1,4 +1,5 @@
 const { replayWalInto } = require('./wal-replay');
+const { LEVELS } = require('./series-key');
 
 /**
  * S0–S5 startup. Ready only waits S0–S3; S4/S5 run without blocking listen.
@@ -61,7 +62,7 @@ async function bootstrap(engine, options = {}) {
   // S3 watermarks
   const t3 = Date.now();
   if (engine.storage) {
-    for (const level of ['1m', '5m', '1h', '1d', '1w', '1mo']) {
+    for (const level of LEVELS) {
       const wm = await engine.storage.getWatermark(engine.leaseKey, level);
       if (wm == null) {
         await engine.storage.setWatermark(engine.leaseKey, level, Date.now());

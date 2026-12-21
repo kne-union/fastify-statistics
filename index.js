@@ -88,6 +88,7 @@ module.exports = fp(
       const { requests } = request.body || {};
       return engine.query.batch(requests);
     });
+    fastify.post(`${options.prefix}/query/buckets`, { onRequest: auth }, async request => engine.query.buckets(request.body || {}));
 
     // Optional built-in SSE route. Push capability lives in the package;
     // the fetchData default is produced by the query facade (same口径).

@@ -196,8 +196,38 @@ describe('v2 batch query: query.batch', () => {
     expect(results[3].data).to.equal(0);
     expect(results[3].level).to.equal('5m');
 
-    // 组内共享：1m、1h、5m 各一次；d 回退依次 1m → 1h → 1d；e 回退 1m → 1h → 1d → 1w → 1mo
-    expect(storage.calls.map(call => call.level)).to.deep.equal(['1m', '1h', '5m', '1m', '1h', '1d', '1m', '1h', '1d', '1w', '1mo']);
+    // 组内共享：1m、1h、5m 各一次；d/e 的跨级回退也批量合并——
+    // 每个候选 level 只读一次（1m → 1h → 1d → 1w → 1mo），d 在 1d 命中后退出，e 走完全部级别。
+    expect(storage.calls.map(call => call.level)).to.deep.equal(['1m', '1h', '5m', '1m', '1h', '1d', '1w', '1mo']);
+  });
+
+  it('跨级回退不随窗口数放大：100 个 1h 窗口（数据落 1h）只做常数次存储读取', async () => {
+    const storage = makeStorage({
+      '1h': Array.from({ length: 100 }, (_, i) => ({
+        seriesKey: 'c',
+        windowStart: BASE - 100 * HOUR + i * HOUR,
+        sum: 1,
+        count: 1
+      }))
+    });
+    const { registry, query } = setup({ storage });
+    registry.register({ name: 'c', kind: 'counter', labelNames: [] });
+    registry.registerSeries({ name: 'c', labels: {} });
+
+    // 100 个 1h 窗口，pickLevelForRange 选 1m，但数据落在 1h —— 触发跨级回退
+    const requests = Array.from({ length: 100 }, (_, i) => ({
+      type: 'total',
+      metric: 'c',
+      from: BASE - 100 * HOUR + i * HOUR,
+      to: BASE - 100 * HOUR + (i + 1) * HOUR
+    }));
+    const results = await query.batch(requests);
+
+    expect(results).to.have.length(100);
+    expect(results.every(r => r.data === 1 && r.level === '1h')).to.equal(true);
+    // 回退前：1m 主查询 1 次 + 100 plan × 逐级别回退 = 201 次；
+    // 回退批量化后：1m 主查询 + 每个候选 level 最多 1 次 = 有上界，与窗口数无关。
+    expect(storage.calls.length).to.be.at.most(6);
   });
 
   it('无匹配 series 时不查询存储：无 groupBy 返回 0，groupBy 返回空对象', async () => {

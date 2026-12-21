@@ -43,6 +43,9 @@ const LEVEL_MS = {
   '1mo': 30 * 24 * 60 * 60 * 1000
 };
 
+// 全部聚合级别，按粒度从细到粗。从 LEVEL_MS 派生，避免多处硬编码列表漂移。
+const LEVELS = Object.keys(LEVEL_MS);
+
 function truncateWindowStart(ts, level) {
   const ms = LEVEL_MS[level];
   if (!ms) throw new Error(`Unknown level: ${level}`);
@@ -89,6 +92,7 @@ module.exports = {
   buildSeriesKey,
   parseDurationMs,
   LEVEL_MS,
+  LEVELS,
   truncateWindowStart,
   nextWindowStart,
   pickLevelForRange
