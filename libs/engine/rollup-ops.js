@@ -1,8 +1,6 @@
 const { fail, codes } = require('./errors');
 const { ROLLUP_CHAIN } = require('./storage');
-const { truncateWindowStart } = require('./series-key');
-
-const WATERMARK_LEVELS = ['1m', '5m', '1h', '1d', '1w', '1mo'];
+const { truncateWindowStart, LEVELS: WATERMARK_LEVELS } = require('./series-key');
 
 /**
  * Watermark / rollup maintenance for the engine facade. Kept in its own module
