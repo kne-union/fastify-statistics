@@ -84,6 +84,10 @@ module.exports = fp(
     fastify.post(`${options.prefix}/query/current`, { onRequest: auth }, async request => engine.query.current(request.body || {}));
     fastify.post(`${options.prefix}/query/quantile`, { onRequest: auth }, async request => engine.query.quantile(request.body || {}));
     fastify.post(`${options.prefix}/query/derived`, { onRequest: auth }, async request => engine.query.derived(request.body || {}));
+    fastify.post(`${options.prefix}/query/batch`, { onRequest: auth }, async request => {
+      const { requests } = request.body || {};
+      return engine.query.batch(requests);
+    });
 
     // Optional built-in SSE route. Push capability lives in the package;
     // the fetchData default is produced by the query facade (same口径).
@@ -108,13 +112,20 @@ module.exports = fp(
                 const from = p.from || new Date(now - 3600000).toISOString();
                 const to = p.to || new Date(now).toISOString();
                 const results = {};
-                for (const metric of p.metrics || []) {
-                  results[metric] = await engine.query.total({
-                    metric,
-                    from,
-                    to,
-                    labels: p.namespace ? { namespace: p.namespace } : undefined,
-                    timezone: p.timezone
+                const list = p.metrics || [];
+                if (list.length) {
+                  const batchResults = await engine.query.batch(
+                    list.map(metric => ({
+                      type: 'total',
+                      metric,
+                      from,
+                      to,
+                      labels: p.namespace ? { namespace: p.namespace } : undefined,
+                      timezone: p.timezone
+                    }))
+                  );
+                  list.forEach((metric, index) => {
+                    results[metric] = batchResults[index];
                   });
                 }
                 return {

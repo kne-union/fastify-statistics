@@ -1,98 +1,57 @@
-# @kne/fastify-statistics
+# fastify-statistics
 
-高性能 Fastify 统计引擎 **v2.0**（干净打断，无 v1 兼容层）。
+### 描述
 
-## 特性
+高性能 Fastify 统计引擎：seriesId 热路径、WAL、series 粒度 rollup、语义查询与业务 SQL 回填
 
-- `register` / `registerSeries` / `ensureSeries` + 热路径 `record` / `observe` / `set(seriesId)`
-- 主线程嵌入（模型 B）+ 异步 WAL；崩溃最多丢约 1s，窗口标 `incomplete`
-- Series 粒度 rollup（`1m → 5m → 1h → 1d → 1w → 1mo`），各实例 flush（`instance_id`），rollup 单写者租约
-- 语义查询：`query.current|rate|quantile|total|derived`，返回 `stale/completeness/asOf`
-- 业务 SQL 回填：`backfill.fromPages`（SQL 在回调内）+ `importWindows` + `rebuildRollup`
+### 关键词
 
-## 快速开始
+fastify, fastify-plugin, statistics, time-series, wal, rollup, metrics
 
-```js
-await fastify.register(require('@kne/fastify-sequelize'), { /* db */ });
-await fastify.register(require('@kne/fastify-statistics'), {
-  name: 'statistics',
-  dbTableNamePrefix: 't_',
-  walDir: './data/statistics-wal'
-});
+### 安装
 
-const statistics = fastify.statistics;
-statistics.register({
-  name: 'interview.completed',
-  kind: 'counter',
-  labelNames: ['projectId', 'scene']
-});
-const s = statistics.ensureSeries('interview.completed', {
-  projectId: 'p-123',
-  scene: 'interview'
-});
-statistics.record(s.id, 1, Date.now());
-
-const total = await statistics.query.total({
-  metric: 'interview.completed',
-  from,
-  to,
-  labels: { scene: 'interview' }
-});
+```shell
+npm i --save @kne/fastify-statistics
 ```
 
-### Gauge provider（当前状态统一入口）
+### 概述
 
-当前状态可由引擎在读取时回源业务库，消费方只需调用 `query.current()`：
+#### 摘要（v2）
 
-```js
-statistics.register({
-  name: 'task.waiting',
-  kind: 'gauge',
-  labelNames: ['type', 'runnerType'],
-  staleness: '5m',
-  providerSource: 'TaskModel',
-  provider: async ({ signal }) => ({
-    snapshotAt: Date.now(),
-    values: [
-      { labels: { type: 'interview', runnerType: 'ai' }, value: 12 }
-    ]
-  })
-});
-const current = await statistics.query.current({ metric: 'task.waiting' });
-// current.values = [{ labels, value, ts, seriesKey }]，多维共享 snapshotAt
-```
+`@kne/fastify-statistics` 2.x：可加原子量、seriesId 热路径、本机 WAL、按 `instance_id` flush、lease 仅保护 rollup、语义查询与 `backfill.fromPages`。
 
-provider 只在 gauge 上合法，必须返回 `{ snapshotAt, values }`；超时 200ms、并发 4、失败熔断 30s，失败保留上次值并置 `stale=true`。
+详见 [v2-migration.md](./v2-migration.md) 与根 README。
 
-### SSE（包内一等能力）
 
-```js
-await statistics.sse.send(reply, {
-  name: 'task.realtime',
-  params: { type: 'interview' },
-  fetchData: async params => ({
-    waiting: await statistics.query.current({ metric: 'task.waiting', labels: params })
-  }),
-  interval: 5,
-  heartbeatInterval: 30000,
-  maxDuration: 1800000
-});
-```
+### 示例
 
-也可开启内置路由：注册时传 `{ sse: { enabled: true } }`。
+### API
 
-## 文档
+#### API（v2）
 
-- 迁移与 SQL 回填：[doc/v2-migration.md](doc/v2-migration.md)
-- 性能基线：[doc/v2-perf-baseline.md](doc/v2-perf-baseline.md)
+本文档已随 **2.0.0** 重写入口说明。完整契约与迁移见：
 
-## 开发
+- [v2-migration.md](./v2-migration.md)
+- 仓库根 [README.md](../README.md)
 
-```bash
-npm test
-npm run benchmark
-```
+门面：`fastify.statistics`（或 `options.name`）。
 
-## License
+| 方法 | 说明 |
+|------|------|
+| `register` / `registerSeries` / `ensureSeries` | metric / series 契约 |
+| `record` / `observe` / `set` | 热路径写入 |
+| `replay` / `importWindows` / `rebuildRollup` | 冷路径 / 回填 |
+| `backfill.fromPages` | 业务 SQL 分页回填编排 |
+| `query.current\|rate\|quantile\|total\|derived\|batch` | 语义查询 |
+| `describe` / `renderMetrics` / `getHealth` | 可发现性 / Prometheus 文本 / 健康检查 |
+| `sse.send` / `sse.runTask` | SSE 数据流 / 长任务进度流（包内传输细节） |
 
-ISC
+Gauge provider 按 metric 在 `register()` 声明：`async ({ signal }) => ({ snapshotAt, values: [{ labels, value }] })`。非法签名或结构抛 `E_PROVIDER_INVALID`；`query.current()` 在过期时按护栏（超时 / 并发 / 熔断）一次性刷新全部维度，返回 `values`、`snapshotAt`、`stale`。
+
+`query.rate()` 逐 series 计算速率后再跨 series 求和，`groupBy` 直接返回分组速率；分母只含 complete 窗口时长。`query.total()/quantile()` 对内存活跃窗口与存储行按窗口覆盖去重，跨级别回退不重复计数。
+
+`query.batch(requests)` 批量查询：请求项为 `{ type: 'total' | 'rate' | 'quantile' | 'current' | 'derived', metric, from, to, labels, groupBy, timezone, window, q, at }`（`type` 缺省为 `total`），返回与请求顺序一致的结果数组，元素结构同单次查询。执行前会先校验全部请求（非法项直接抛错、不产生部分查询）；`total/rate/quantile` 共享 series 匹配、一次内存快照，并按选中的存储级别合并读取（同一 level 只读一次存储），`current/derived` 按请求顺序执行。HTTP：`POST /api/statistics/query/batch`，body 为 `{ "requests": [...] }`。
+
+HTTP（默认前缀 `/api/statistics`）：`/describe`、`/metrics`、`/health`、`/query/*`、`/sse`（`sse.enabled` 时）。`/health` 暴露 `readiness/degraded/s5Armed/startup/stats`。
+
+v1 的 `collect` / `periodStat` / channel API **已移除**。

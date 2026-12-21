@@ -28,6 +28,17 @@ function resolveAt(at) {
 
 const completenessOf = collected => (collected.unrecoverableWindows.length ? 'unrecoverable' : collected.incompleteWindows.length ? 'incomplete' : 'complete');
 
+const ATOMIC_QUERY_TYPES = new Set(['total', 'rate', 'quantile']);
+const BATCH_QUERY_TYPES = new Set(['total', 'rate', 'quantile', 'current', 'derived']);
+
+function batchLabelsKey(labels) {
+  if (!labels || typeof labels !== 'object') return '';
+  return Object.keys(labels)
+    .sort()
+    .map(k => `${k}=${String(labels[k])}`)
+    .join('\u0001');
+}
+
 class QueryEngine {
   constructor({ registry, aggregator, storage, timeWheel, providerGate, stats }) {
     this.registry = registry;
@@ -180,21 +191,74 @@ class QueryEngine {
     });
   }
 
-  /**
-   * Collect per-series atomic values once for total/rate/quantile.
-   * Deduplication covers both exact window keys and coarse stored buckets that
-   * contain active 1m memory windows, so cross-level fallback cannot double count.
-   */
-  async _collectAtomic({ metric, from, to, labels }) {
+  _validateRange(from, to) {
     const start = +new Date(from);
     const end = +new Date(to);
     if (!(end > start)) fail(codes.E_QUERY_RANGE_TOO_LARGE, 'invalid range');
     if (end - start > 3 * 365 * LEVEL_MS['1d']) {
       fail(codes.E_QUERY_RANGE_TOO_LARGE, 'range too large');
     }
+    return { start, end };
+  }
 
+  // Snapshot active in-memory windows once; callers filter by series and range.
+  _snapshotActiveWindows(seriesIds = null) {
+    const snapshots = [];
+    for (const item of this.aggregator.listActiveWindows()) {
+      if (seriesIds && !seriesIds.has(item.seriesId)) continue;
+      const snap = this.aggregator.snapshotWindow(item.seriesId, item.windowStart);
+      if (snap) snapshots.push({ seriesId: item.seriesId, windowStart: item.windowStart, snap });
+    }
+    return snapshots;
+  }
+
+  _memoryEntriesFor(seriesList, start, end, activeSnapshots) {
+    const byId = new Map(seriesList.map(s => [s.id, s]));
+    const entries = [];
+    for (const item of activeSnapshots) {
+      const s = byId.get(item.seriesId);
+      if (!s || item.windowStart < start || item.windowStart >= end) continue;
+      entries.push({ seriesKey: s.seriesKey, windowStart: item.windowStart, snap: item.snap });
+    }
+    return entries;
+  }
+
+  // Fallback across levels when the picked level has no rows for this request
+  // (e.g. backfill wrote 1h while the picker chose 1m).
+  async _fallbackStorageRows({ seriesList, level, start, end }) {
+    const seriesKeys = seriesList.map(s => s.seriesKey);
+    for (const alt of ['1m', '5m', '1h', '1d', '1w', '1mo']) {
+      if (alt === level) continue;
+      const rows = await this.storage.queryWindows({ seriesKeys, level: alt, from: start, to: end });
+      if (rows.length) return { rows: this.storage.mergeRows(rows), level: alt };
+    }
+    return { rows: [], level };
+  }
+
+  async _queryStorageRows({ seriesList, level, start, end }) {
+    if (!this.storage || !seriesList.length) return { rows: [], level };
+    const seriesKeys = seriesList.map(s => s.seriesKey);
+    const rows = await this.storage.queryWindows({ seriesKeys, level, from: start, to: end });
+    if (!rows.length) return this._fallbackStorageRows({ seriesList, level, start, end });
+    return { rows: this.storage.mergeRows(rows), level };
+  }
+
+  /**
+   * Collect per-series atomic values once for total/rate/quantile.
+   * Deduplication covers both exact window keys and coarse stored buckets that
+   * contain active 1m memory windows, so cross-level fallback cannot double count.
+   */
+  async _collectAtomic({ metric, from, to, labels }) {
+    const { start, end } = this._validateRange(from, to);
     const level = pickLevelForRange(start, end);
     const seriesList = this._matchSeries(metric, labels);
+    const activeSnapshots = this._snapshotActiveWindows(new Set(seriesList.map(s => s.id)));
+    const memEntries = this._memoryEntriesFor(seriesList, start, end, activeSnapshots);
+    const { rows: stored, level: storageLevel } = await this._queryStorageRows({ seriesList, level, start, end });
+    return this._tallyAtomic({ start, end, seriesList, memEntries, stored, storageLevel });
+  }
+
+  _tallyAtomic({ start, end, seriesList, memEntries, stored, storageLevel }) {
     const states = new Map();
     for (const s of seriesList) {
       states.set(s.seriesKey, {
@@ -211,37 +275,6 @@ class QueryEngine {
       const wEnd = nextWindowStart(ws, windowLevel);
       return Math.max(0, Math.min(wEnd, end) - Math.max(ws, start));
     };
-
-    // Pass 1: in-memory active windows (freshest).
-    const memEntries = [];
-    for (const s of seriesList) {
-      for (const item of this.aggregator.listActiveWindows()) {
-        if (item.seriesId !== s.id) continue;
-        if (item.windowStart < start || item.windowStart >= end) continue;
-        const snap = this.aggregator.snapshotWindow(s.id, item.windowStart);
-        if (snap) memEntries.push({ seriesKey: s.seriesKey, windowStart: item.windowStart, snap });
-      }
-    }
-
-    // Pass 2: durable windows. Fallback across levels when the picked level has
-    // no rows (e.g. backfill wrote 1h while the picker chose 1m).
-    let storageLevel = level;
-    let stored = [];
-    if (this.storage && seriesList.length) {
-      const seriesKeys = seriesList.map(s => s.seriesKey);
-      let rows = await this.storage.queryWindows({ seriesKeys, level, from: start, to: end });
-      if (!rows.length) {
-        for (const alt of ['1m', '5m', '1h', '1d', '1w', '1mo']) {
-          if (alt === level) continue;
-          rows = await this.storage.queryWindows({ seriesKeys, level: alt, from: start, to: end });
-          if (rows.length) {
-            storageLevel = alt;
-            break;
-          }
-        }
-      }
-      stored = this.storage.mergeRows(rows);
-    }
 
     const memExactKeys = new Set(memEntries.map(entry => `${entry.seriesKey}|${entry.windowStart}`));
     const storedRanges = new Map();
@@ -324,15 +357,7 @@ class QueryEngine {
     return groupBy.map(k => series.labels[k]).join('|');
   }
 
-  async rate({ metric, window = '5m', labels, groupBy }) {
-    const m = this.registry.getMetric(metric);
-    if (m.kind === 'gauge') {
-      fail(codes.E_KIND_MISMATCH, 'rate() cannot be used on gauge; use current()', { kind: m.kind });
-    }
-    const winMs = parseDurationMs(window, 5 * 60 * 1000);
-    const to = Date.now();
-    const from = to - winMs;
-    const collected = await this._collectAtomic({ metric, from, to, labels });
+  _formatRate(collected, { groupBy } = {}) {
     const seriesRates = [...collected.states.values()].map(state => ({
       state,
       value: state.completeMs > 0 ? state.sum / (state.completeMs / 1000) : 0
@@ -353,7 +378,7 @@ class QueryEngine {
     }
     return resultBase({
       data,
-      window: { start: from, end: to },
+      window: { start: collected.start, end: collected.end },
       level: collected.level,
       completeness: collected.completeness,
       incompleteWindows: collected.incompleteWindows,
@@ -362,12 +387,7 @@ class QueryEngine {
     });
   }
 
-  async total({ metric, from, to, labels, groupBy, timezone }) {
-    const m = this.registry.getMetric(metric);
-    if (m.kind === 'gauge') {
-      fail(codes.E_KIND_MISMATCH, 'total() requires counter/histogram', { kind: m.kind });
-    }
-    const collected = await this._collectAtomic({ metric, from, to, labels });
+  _formatTotal(collected, { groupBy, timezone } = {}) {
     const states = [...collected.states.values()];
     let data = states.reduce((acc, s) => acc + s.sum, 0);
     if (groupBy?.length) {
@@ -390,6 +410,42 @@ class QueryEngine {
     });
   }
 
+  _formatQuantile(collected, { q = 0.99 } = {}) {
+    let sketch = new SimpleSketch();
+    for (const state of collected.states.values()) {
+      if (state.sketch) sketch = sketch.merge(state.sketch);
+    }
+    return resultBase({
+      data: sketch.quantile(q),
+      window: { start: collected.start, end: collected.end },
+      level: collected.level,
+      completeness: collected.completeness,
+      incompleteWindows: collected.incompleteWindows,
+      unrecoverableWindows: collected.unrecoverableWindows
+    });
+  }
+
+  async rate({ metric, window = '5m', labels, groupBy }) {
+    const m = this.registry.getMetric(metric);
+    if (m.kind === 'gauge') {
+      fail(codes.E_KIND_MISMATCH, 'rate() cannot be used on gauge; use current()', { kind: m.kind });
+    }
+    const winMs = parseDurationMs(window, 5 * 60 * 1000);
+    const to = Date.now();
+    const from = to - winMs;
+    const collected = await this._collectAtomic({ metric, from, to, labels });
+    return this._formatRate(collected, { groupBy });
+  }
+
+  async total({ metric, from, to, labels, groupBy, timezone }) {
+    const m = this.registry.getMetric(metric);
+    if (m.kind === 'gauge') {
+      fail(codes.E_KIND_MISMATCH, 'total() requires counter/histogram', { kind: m.kind });
+    }
+    const collected = await this._collectAtomic({ metric, from, to, labels });
+    return this._formatTotal(collected, { groupBy, timezone });
+  }
+
   async quantile({ metric, q = 0.99, window = '1h', labels }) {
     const m = this.registry.getMetric(metric);
     if (m.kind !== 'histogram') {
@@ -399,18 +455,165 @@ class QueryEngine {
     const to = Date.now();
     const from = to - winMs;
     const collected = await this._collectAtomic({ metric, from, to, labels });
-    let sketch = new SimpleSketch();
-    for (const state of collected.states.values()) {
-      if (state.sketch) sketch = sketch.merge(state.sketch);
+    return this._formatQuantile(collected, { q });
+  }
+
+  /**
+   * Batch query: validate every request first, then execute atomic queries
+   * (total/rate/quantile) with shared series matching, one memory snapshot and
+   * one storage range read per picked level. current/derived run in request order.
+   * Returns results aligned with `requests` (same shape as the single-call APIs).
+   */
+  async batch(requests) {
+    if (!Array.isArray(requests)) {
+      fail(codes.E_INVALID_QUERY, 'batch() requires an array of query requests');
     }
-    return resultBase({
-      data: sketch.quantile(q),
-      window: { start: from, end: to },
-      level: collected.level,
-      completeness: collected.completeness,
-      incompleteWindows: collected.incompleteWindows,
-      unrecoverableWindows: collected.unrecoverableWindows
+    if (!requests.length) return [];
+
+    const now = Date.now();
+    const plans = requests.map((item, index) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        fail(codes.E_INVALID_QUERY, 'invalid batch query request', { index });
+      }
+      const type = item.type || 'total';
+      if (!BATCH_QUERY_TYPES.has(type)) {
+        fail(codes.E_INVALID_QUERY, `unsupported batch query type: ${type}`, { index });
+      }
+      if (ATOMIC_QUERY_TYPES.has(type)) {
+        const m = this.registry.getMetric(item.metric);
+        if (type === 'quantile' && m.kind !== 'histogram') {
+          fail(codes.E_KIND_MISMATCH, 'quantile() requires histogram', { kind: m.kind });
+        }
+        if (type !== 'quantile' && m.kind === 'gauge') {
+          const message = type === 'rate' ? 'rate() cannot be used on gauge; use current()' : 'total() requires counter/histogram';
+          fail(codes.E_KIND_MISMATCH, message, { kind: m.kind });
+        }
+        let from = item.from;
+        let to = item.to;
+        if (type === 'rate') {
+          const winMs = parseDurationMs(item.window, 5 * 60 * 1000);
+          to = now;
+          from = now - winMs;
+        } else if (type === 'quantile') {
+          const winMs = parseDurationMs(item.window, 60 * 60 * 1000);
+          to = now;
+          from = now - winMs;
+        }
+        const { start, end } = this._validateRange(from, to);
+        return {
+          index,
+          type,
+          metric: item.metric,
+          labels: item.labels,
+          groupBy: item.groupBy,
+          timezone: item.timezone,
+          q: item.q,
+          start,
+          end,
+          level: pickLevelForRange(start, end)
+        };
+      }
+      if (type === 'current') {
+        const m = this.registry.getMetric(item.metric);
+        if (m.kind !== 'gauge') {
+          fail(codes.E_KIND_MISMATCH, 'current() requires gauge; use rate|total', { kind: m.kind });
+        }
+        resolveAt(item.at != null ? item.at : 'now');
+        return { index, type, raw: item };
+      }
+      if (!this.registry.getRule(item.metric)) {
+        fail(codes.E_UNREGISTERED_METRIC, `derived rule not found: ${item.metric}`);
+      }
+      return { index, type, raw: item };
     });
+
+    const atomicPlans = plans.filter(plan => ATOMIC_QUERY_TYPES.has(plan.type));
+
+    // Share series matching per (metric, labels filter).
+    const seriesCache = new Map();
+    for (const plan of atomicPlans) {
+      const key = `${plan.metric}\u0002${batchLabelsKey(plan.labels)}`;
+      if (!seriesCache.has(key)) seriesCache.set(key, this._matchSeries(plan.metric, plan.labels));
+      plan.seriesList = seriesCache.get(key);
+    }
+
+    // One memory snapshot for the whole batch.
+    const seriesIds = new Set();
+    for (const plan of atomicPlans) {
+      for (const s of plan.seriesList) seriesIds.add(s.id);
+    }
+    const activeSnapshots = atomicPlans.length ? this._snapshotActiveWindows(seriesIds) : [];
+    for (const plan of atomicPlans) {
+      plan.memEntries = this._memoryEntriesFor(plan.seriesList, plan.start, plan.end, activeSnapshots);
+    }
+
+    // One storage range read per picked level, shared across requests/series.
+    if (this.storage) {
+      const levelGroups = new Map();
+      for (const plan of atomicPlans) {
+        if (!plan.seriesList.length) continue;
+        if (!levelGroups.has(plan.level)) levelGroups.set(plan.level, []);
+        levelGroups.get(plan.level).push(plan);
+      }
+      for (const [level, group] of levelGroups) {
+        const keys = new Set();
+        let minStart = Infinity;
+        let maxEnd = -Infinity;
+        for (const plan of group) {
+          for (const s of plan.seriesList) keys.add(s.seriesKey);
+          if (plan.start < minStart) minStart = plan.start;
+          if (plan.end > maxEnd) maxEnd = plan.end;
+        }
+        const rows = await this.storage.queryWindows({ seriesKeys: [...keys], level, from: minStart, to: maxEnd });
+        const bySeries = new Map();
+        for (const row of rows.length ? this.storage.mergeRows(rows) : []) {
+          if (!bySeries.has(row.seriesKey)) bySeries.set(row.seriesKey, []);
+          bySeries.get(row.seriesKey).push(row);
+        }
+        for (const plan of group) {
+          const planKeys = new Set(plan.seriesList.map(s => s.seriesKey));
+          const stored = [];
+          for (const seriesKey of planKeys) {
+            for (const row of bySeries.get(seriesKey) || []) {
+              if (row.windowStart >= plan.start && row.windowStart < plan.end) stored.push(row);
+            }
+          }
+          plan.storageLevel = level;
+          plan.stored = stored;
+          if (!stored.length) {
+            const fallback = await this._fallbackStorageRows({ seriesList: plan.seriesList, level, start: plan.start, end: plan.end });
+            plan.stored = fallback.rows;
+            plan.storageLevel = fallback.level;
+          }
+        }
+      }
+    }
+    for (const plan of atomicPlans) {
+      if (!plan.stored) {
+        plan.stored = [];
+        plan.storageLevel = plan.level;
+      }
+    }
+
+    const results = new Array(plans.length);
+    for (const plan of atomicPlans) {
+      const collected = this._tallyAtomic({
+        start: plan.start,
+        end: plan.end,
+        seriesList: plan.seriesList,
+        memEntries: plan.memEntries,
+        stored: plan.stored,
+        storageLevel: plan.storageLevel
+      });
+      if (plan.type === 'total') results[plan.index] = this._formatTotal(collected, plan);
+      else if (plan.type === 'rate') results[plan.index] = this._formatRate(collected, plan);
+      else results[plan.index] = this._formatQuantile(collected, plan);
+    }
+    for (const plan of plans) {
+      if (plan.type === 'current') results[plan.index] = await this.current(plan.raw);
+      else if (plan.type === 'derived') results[plan.index] = await this.derived(plan.raw);
+    }
+    return results;
   }
 
   async derived({ metric, from, to }) {
